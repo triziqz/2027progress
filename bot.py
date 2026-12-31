@@ -1,5 +1,5 @@
 """Postet "2027 is x % over." mit Fortschrittsbalken auf X."""
-import base64, hashlib, hmac, json, os, secrets, sys, time, uuid
+import base64, json, os, subprocess, sys, uuid
 import urllib.error, urllib.parse, urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -9,6 +9,8 @@ from PIL import Image, ImageDraw
 YEAR = 2027
 TZ = ZoneInfo("Europe/Berlin")  # wann das Jahr beginnt und endet
 STATE = Path("last_percent.txt")
+TOKEN_FILE = Path("token.enc")
+access_token = None
 
 
 def percent_at(now):
@@ -34,30 +36,40 @@ def draw_image(percent, path):
     img.save(path)
 
 
-def quote(s):
-    return urllib.parse.quote(str(s), safe="-._~")
+def openssl(data, *args):
+    """Ver-/Entschlüsselt den Token, damit er im öffentlichen Repository liegen darf."""
+    cmd = ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-a", "-A", "-pass", "env:X_CLIENT_SECRET", *args]
+    return subprocess.run(cmd, input=data, capture_output=True, check=True).stdout
 
 
-def signature(method, url, params, consumer_secret, token_secret):
-    pairs = "&".join(f"{k}={v}" for k, v in sorted((quote(k), quote(v)) for k, v in params.items()))
-    base = "&".join([method, quote(url), quote(pairs)])
-    key = f"{quote(consumer_secret)}&{quote(token_secret)}".encode()
-    return base64.b64encode(hmac.new(key, base.encode(), hashlib.sha1).digest()).decode()
+def login():
+    """Holt einen neuen Access Token (OAuth 2.0). X gibt dabei auch einen neuen Refresh Token aus."""
+    candidates = []
+    if TOKEN_FILE.exists():
+        candidates.append(openssl(TOKEN_FILE.read_bytes(), "-d").decode())
+    candidates.append(os.environ["X_REFRESH_TOKEN"].strip())
+    pair = f'{os.environ["X_CLIENT_ID"].strip()}:{os.environ["X_CLIENT_SECRET"].strip()}'
+    headers = {"Authorization": "Basic " + base64.b64encode(pair.encode()).decode(),
+               "Content-Type": "application/x-www-form-urlencoded"}
+    for token in candidates:
+        body = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": token}).encode()
+        req = urllib.request.Request("https://api.x.com/2/oauth2/token", data=body, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as res:
+                data = json.load(res)
+        except urllib.error.HTTPError as e:
+            error = f"Anmeldung fehlgeschlagen ({e.code}): {e.read().decode(errors='replace')}"
+            continue
+        # Sofort speichern: der alte Refresh Token ist danach ungültig
+        TOKEN_FILE.write_bytes(openssl(data.get("refresh_token", token).encode()))
+        return data["access_token"]
+    sys.exit(error)
 
 
 def request(method, url, body=None, content_type=None):
-    """Signierter Aufruf der X API (OAuth 1.0a)."""
-    oauth = {
-        "oauth_consumer_key": os.environ["X_API_KEY"],
-        "oauth_token": os.environ["X_ACCESS_TOKEN"],
-        "oauth_nonce": secrets.token_hex(16),
-        "oauth_timestamp": str(int(time.time())),
-        "oauth_signature_method": "HMAC-SHA1",
-        "oauth_version": "1.0",
-    }
-    oauth["oauth_signature"] = signature(
-        method, url, oauth, os.environ["X_API_SECRET"], os.environ["X_ACCESS_SECRET"])
-    headers = {"Authorization": "OAuth " + ", ".join(f'{k}="{quote(v)}"' for k, v in oauth.items())}
+    global access_token
+    access_token = access_token or login()
+    headers = {"Authorization": f"Bearer {access_token}"}
     if content_type:
         headers["Content-Type"] = content_type
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
